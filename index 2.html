@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Swing Lab">
+<title>Swing Lab</title>
+<style>
+:root{--bg:#10171b;--card:#192228;--line:#2a363d;--fg:#eef2f3;--mut:#93a1a8;--y:#f5e642;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 -apple-system,system-ui,sans-serif;padding:max(14px,env(safe-area-inset-top)) 14px max(20px,env(safe-area-inset-bottom));max-width:620px;margin-inline:auto}
+h1{font-size:26px;margin:4px 0 2px;letter-spacing:-.02em}
+p.sub{color:var(--mut);margin:0 0 14px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+label.btn,button{background:var(--y);color:#10171b;border:0;border-radius:10px;padding:12px 16px;font:600 16px -apple-system,system-ui,sans-serif;cursor:pointer}
+button.alt{background:var(--card);color:var(--fg);border:1px solid var(--line)}
+input[type=file]{display:none}
+input[type=number],select{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:9px;font-size:16px;width:84px}
+select{width:auto}
+.f{color:var(--mut);font-size:14px;display:flex;gap:6px;align-items:center}
+#stage{display:none;margin-top:14px}
+canvas{width:100%;height:auto;display:block;border-radius:10px;background:#000}
+input[type=range]{width:100%;accent-color:var(--y);margin:10px 0 4px}
+#st{color:var(--mut);font-size:14px;min-height:20px;margin-top:10px}
+table{width:100%;border-collapse:collapse;margin-top:12px;background:var(--card);border-radius:10px;overflow:hidden}
+th,td{padding:10px 12px;text-align:right;border-bottom:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left}
+th{color:var(--mut);font-weight:500;font-size:14px}
+td.n{font-variant-numeric:tabular-nums;font-weight:600;color:var(--y)}
+tr:last-child td{border-bottom:0}
+.phases{margin-top:12px}
+.phases button{padding:9px 12px;font-size:14px}
+.note{color:var(--mut);font-size:13px;margin-top:12px}
+</style>
+</head>
+<body>
+<h1>Swing Lab</h1>
+<p class="sub">Measure head, hip and front-foot movement and spine angle from a side-view swing video.</p>
+
+<div class="row">
+  <label class="btn">Choose swing video<input id="f" type="file" accept="video/*"></label>
+  <span class="f">Height (in) <input id="ht" type="number" value="72" min="40" max="90"></span>
+  <span class="f">Analysis <select id="fps"><option value="30">30 fps</option><option value="60" selected>60 fps</option></select></span>
+</div>
+<div id="st">Pick a video to begin. Film from the side with the phone on a tripod.</div>
+
+<div id="stage">
+  <canvas id="c"></canvas>
+  <input id="sl" type="range" min="0" max="0" value="0">
+  <div class="row"><button class="alt" id="prev">Back</button><button class="alt" id="next">Forward</button><span class="f" id="fl"></span></div>
+  <div class="phases row">
+    <span class="f">Set this frame as:</span>
+    <button class="alt" data-p="load">Load</button>
+    <button class="alt" data-p="plant">Foot plant</button>
+    <button class="alt" data-p="contact">Contact</button>
+  </div>
+  <table>
+    <tr><th>Inches</th><th>Load</th><th>Stride</th><th>Net</th></tr>
+    <tr><td>Head</td><td class="n" id="h1"></td><td class="n" id="h2"></td><td class="n" id="h3"></td></tr>
+    <tr><td>Belt buckle</td><td class="n" id="b1"></td><td class="n" id="b2"></td><td class="n" id="b3"></td></tr>
+    <tr><td>Front foot</td><td class="n" id="o1"></td><td class="n" id="o2"></td><td class="n" id="o3"></td></tr>
+    <tr><td>Spine angle at contact</td><td colspan="3" class="n" id="sp"></td></tr>
+  </table>
+  <div class="note">Positive means toward the pitcher. Inches are estimated from the height you entered, so treat them as approximate. Phases are auto-detected; scrub to the right frame and use the buttons above to correct them.</div>
+</div>
+<video id="v" playsinline muted preload="auto" style="position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none"></video>
+
+<script type="module">
+import {PoseLandmarker,FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm";
+const $=id=>document.getElementById(id), v=$('v'), c=$('c'), ctx=c.getContext('2d');
+let lm=null, F=[], S={}, ph={}, dir=1, ppi=1, fps=60, cur=0;
+const tmo=(p,ms,m)=>Promise.race([p,new Promise((_,r)=>setTimeout(()=>r(new Error(m)),ms))]);
+
+async function getLm(){
+  if(lm) return lm;
+  const st=$('st');
+  st.textContent='Loading pose engine (step 1 of 2)…';
+  const fs=await tmo(FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"),30000,'The pose engine didn’t download.');
+  st.textContent='Downloading pose model (step 2 of 2)…';
+  const modelAssetPath="https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+  lm=await tmo(PoseLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath},runningMode:"IMAGE",numPoses:1}),60000,'The pose model didn’t download.');
+  return lm;
+}
+const seek=t=>new Promise(r=>{v.onseeked=()=>r(); v.currentTime=t; setTimeout(r,2000);});
+const sm=a=>a.map((p,i)=>{const q=[a[Math.max(0,i-1)],p,a[Math.min(a.length-1,i+1)]];return{x:(q[0].x+q[1].x+q[2].x)/3,y:(q[0].y+q[1].y+q[2].y)/3}});
+const mid=(p,a,b)=>({x:(p[a].x+p[b].x)/2,y:(p[a].y+p[b].y)/2});
+const sp=a=>a.map((p,i)=>i?Math.hypot(p.x-a[i-1].x,p.y-a[i-1].y):0);
+
+$('f').onchange=async e=>{
+  const file=e.target.files[0]; if(!file) return;
+  const st=$('st'); st.textContent='Loading video…';
+  try{
+    const meta=new Promise(r=>v.onloadedmetadata=r);
+    v.src=URL.createObjectURL(file); v.load();
+    await tmo(meta,20000,'The video didn’t load. Try a shorter clip or turn off Low Power Mode.');
+    c.width=v.videoWidth; c.height=v.videoHeight;
+    st.textContent='Loading pose model…';
+    const L=await getLm();
+    fps=+$('fps').value; const dur=v.duration, N=Math.floor(dur*fps)-1;
+    F=[]; let last=null;
+    for(let i=0;i<N;i++){
+      await seek(Math.min(i/fps+0.001,dur-0.01));
+      const r=L.detect(v), p=r.landmarks[0];
+      if(p) last=p.map(q=>({x:q.x*c.width,y:q.y*c.height}));
+      F.push(last);
+      st.textContent=`Tracking body… ${Math.round(i/N*100)}%`;
+    }
+    F=F.filter(Boolean);
+    if(F.length<10){ st.textContent="Couldn’t find a person in this video. Film the full body from the side."; return; }
+    analyze();
+    $('stage').style.display='block';
+    $('sl').max=F.length-1; show(0);
+    st.textContent='Done. Drag the slider to scrub the swing.';
+  }catch(err){
+    st.textContent='Something failed: '+err.message+'. Check your connection (the pose model downloads on first use) and try again.';
+  }
+};
+
+function analyze(){
+  const n=F.length;
+  S={head:sm(F.map(p=>p[0])), belt:sm(F.map(p=>mid(p,23,24))), la:sm(F.map(p=>p[27])), ra:sm(F.map(p=>p[28])), wr:sm(F.map(p=>mid(p,15,16))), sh:sm(F.map(p=>mid(p,11,12)))};
+  const rng=a=>{let m=0,at=0;a.forEach((p,i)=>{const d=Math.abs(p.x-a[0].x);if(d>m){m=d;at=i}});return{m,d:Math.sign(a[at].x-a[0].x)||1}};
+  const rl=rng(S.la), rr=rng(S.ra), pick=rl.m>=rr.m?rl:rr;
+  S.front=rl.m>=rr.m?S.la:S.ra; dir=pick.d;
+  const fs=sp(S.front), mx=Math.max(...fs), thr=.2*mx, pk=fs.indexOf(mx);
+  const a=fs.findIndex(s=>s>thr);
+  const load=Math.max(0,a-1);
+  let plant=n-1; for(let i=pk;i<n;i++){ if(fs[i]<thr){plant=i;break;} }
+  const ws=sp(S.wr); let contact=plant, best=-1;
+  for(let i=plant;i<n;i++){ if(ws[i]>best){best=ws[i];contact=i;} }
+  ph={load,plant,contact};
+  const p=F[0], ankY=(p[27].y+p[28].y)/2;
+  const bodyPx=(ankY-p[0].y)/0.92;
+  ppi=bodyPx/(+$('ht').value||72);
+}
+
+function trail(a,i){
+  ctx.beginPath(); ctx.moveTo(a[0].x,a[0].y);
+  for(let k=1;k<=i;k++) ctx.lineTo(a[k].x,a[k].y);
+  ctx.stroke();
+}
+function draw(){
+  ctx.drawImage(v,0,0,c.width,c.height);
+  ctx.lineWidth=Math.max(3,c.width/260); ctx.lineJoin='round';
+  ctx.strokeStyle='#f5e642';
+  trail(S.head,cur); trail(S.belt,cur); trail(S.front,cur);
+  ctx.strokeStyle='rgba(255,255,255,.85)';
+  ctx.beginPath(); ctx.moveTo(S.belt[cur].x,S.belt[cur].y); ctx.lineTo(S.sh[cur].x,S.sh[cur].y); ctx.stroke();
+}
+async function show(i){
+  cur=Math.max(0,Math.min(F.length-1,i)); $('sl').value=cur;
+  await seek(cur/fps+0.001); draw();
+  $('fl').textContent=`Frame ${cur+1} of ${F.length}`;
+  table();
+}
+const fmt=n=>(n>0?'+':'')+n;
+function table(){
+  const d=(a,x,y)=>fmt(Math.round((a[y].x-a[x].x)*dir/ppi));
+  const {load,plant,contact}=ph;
+  [['h',S.head],['b',S.belt],['o',S.front]].forEach(([k,a])=>{
+    $(k+'1').textContent=d(a,0,load); $(k+'2').textContent=d(a,load,plant); $(k+'3').textContent=d(a,0,plant);
+  });
+  const dx=(S.sh[contact].x-S.belt[contact].x)*dir, dy=S.belt[contact].y-S.sh[contact].y;
+  const deg=Math.round(Math.atan2(Math.abs(dx),dy)*180/Math.PI);
+  $('sp').textContent=`${deg}° ${dx<0?'back':'forward'}`;
+}
+$('sl').oninput=e=>show(+e.target.value);
+$('prev').onclick=()=>show(cur-1);
+$('next').onclick=()=>show(cur+1);
+document.querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>{ph[b.dataset.p]=cur; table();});
+$('ht').onchange=()=>{ if(F.length){const p=F[0],y=(p[27].y+p[28].y)/2; ppi=((y-p[0].y)/0.92)/(+$('ht').value||72); table();} };
+</script>
+</body>
+</html>
